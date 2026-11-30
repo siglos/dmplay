@@ -1,3 +1,18 @@
+; DMPLAY.ASM - DMPLAY 1.1, the DOS Movie Player.  One program, two engines, chosen by the type of the movie file:
+;
+;     DMPLAY [options] [FILE]
+;
+;   graphics engine : SMV / SMx / SMVC movies  - VGA mode 13h, 1x1 pixel updates, streamed from disk through ring buffers in extended memory   (salute edition player)
+;   text engine     : ASCII anime, BAFH / BAFP / N4wH .DAT movies - 80x25 text mode, user-defined glyph fonts, Huffman+LZSS packed (the Bad Apple player of stampress)
+;
+; The movie is opened, its first bytes decide the engine, and the command line, the help text, the memory policy and the sound track options are shared.
+; This file is the single source (nasm -f bin -o DMPLAY.COM DMPLAY.ASM); it is composed from src/shell.asm, src/ascii_engine.asm and src/smv_engine.asm by tools/compose.py.
+;
+; Memory map of the COM segment: the shell and the text engine come first and stay intact in both modes; the graphics engine follows.  The work memory of the text
+; engine (BA_BSS, 47686 bytes) overlays the graphics engine - which is dead once a text-mode movie has been chosen - and is cleared before the text engine starts.
+; Salute edition: the stamp  Swan@0x557  is the key of the SMx files (graphics) and of the signed N4wH files (text); on the loading screens it is written black on black
+; in the last text row (SPACE = gray background shows it); -q selects the other loading blessing.
+
 bits 16
 cpu 386
 org 100h
@@ -138,23 +153,23 @@ ba_launch:
         jmp     ba_start
 
 ; ---- shared messages and the one help text
-msg_usage       db 'DMPLAY v1.2, the DOS Movie Player for 386+ and VGA.', 13, 10, 13, 10
-                db 'usage: DMPLAY [options] [FILE]', 13, 10, 13, 10
-                db '  FILE     movie file to play (default: the first *.SMV of the folder)', 13, 10
-                db '  -a FILE  PC-speaker PWM audio track (default: <FILE>.SPK)', 13, 10
-                db '  -n       no audio track', 13, 10
+msg_usage       db 'DMPLAY 1.1 - DOS Movie Player: graphics (SMV) and ASCII-anime (text mode) movies in one program', 13, 10
+                db 'usage: DMPLAY [options] [FILE]', 13, 10
+                db '  FILE     movie - the type is recognised from the file: SMV / SMx / SMVC = 320x200 graphics, BAFH / BAFP / N4wH (.DAT) = ASCII anime in 80x25 text mode', 13, 10
+                db '           (no FILE: the first *.SMV of the folder - a combined movie+sound file plays by itself - else BADAPPLE.DAT)', 13, 10
+                db '  -a FILE  PC-speaker PWM audio track, SPKA ADPCM 4/2-bit; overrides the sound inside a combined file', 13, 10
+                db '           (default: the sound inside the combined file, else FILE.SPK next to the movie, else BADAPPLE.SPK)', 13, 10
+                db '  -n       no audio track (ASCII anime: the melody inside the movie is played)', 13, 10
                 db '  -q       alternate loading blessing', 13, 10
-                db '  Graphics only: -m KB extended memory to use (default: all that is free)', 13, 10
-				db '                 -c KB biggest disk read 2..32', 13, 10
-				db '                 -p KB preload before the first frame', 13, 10
-                db '                 -k N decode ahead 0..2 ', 13, 10
-				db '                 -d never drop frames', 13, 10
-				db '                 -v no vsync wait', 13, 10
-				db '                 -l loop', 13, 10
-				db '                 -f free-run: no timing, no sound, prints the decoding speed', 13, 10
-                db '  ASCII only:    -s decode on the fly', 13, 10
-                db '                 -h/-t audio at 1/2 or 2/3 of the rate', 13, 10
-                db '  Control:       ESC quit, M mute, SPACE pause ', 13, 10, '$'
+                db '  -m KB    extended memory to use (default: all that is free). Text mode: the movie is unpacked into memory when it fits, else the packed file streams from disk', 13, 10
+                db '           through a ring of that memory (the sound track is kept in memory)', 13, 10
+                db '  graphics only:  -c KB biggest disk read 2..32   -p KB preload before the first frame', 13, 10
+                db '                  -k N decode ahead 0..2   -d never drop frames   -v no vsync wait   -l loop   -f free-run: no timing, no sound, prints the decoding speed', 13, 10
+                db '  text mode only: -s always stream the packed movie from disk (smallest memory use; chosen automatically when the unpacked movie does not fit)', 13, 10
+                db '                  -h / -t audio at 1/2 / 2/3 of the rate (4-bit tracks; less CPU)', 13, 10
+                db 'keys:    ESC quit, M mute, SPACE pause (while loading: gray background)', 13, 10
+                db 'needs:   386+ and VGA. Graphics: HIMEM.SYS - or nothing, the player then finds the extended memory itself; EMM386 works, slower.', 13, 10
+                db '         Text mode: HIMEM.SYS (XMS); EMM386 works.', 13, 10, '$'
 msg_movie_bad   db 'the movie is missing or not a valid SMV / BAFH / BAFP / N4wH file', 13, 10, '$'
 msg_nomem       db 'not enough conventional memory for the text-mode engine (about 64 KB + 20 KB free behind the program are needed)', 13, 10, '$'
 msg_xms_found   db 'XMS found: $'
@@ -163,8 +178,7 @@ msg_xms_end     db ' KB - nothing was played (a smaller movie, -s, or more free 
 fe_defdat       db 'BADAPPLE.DAT', 0
 fe_defsmv       db 'MOVIE.SMV', 0
 fe_hdr          dd 0
-ba_memsave      db 0                            ; -s / -h / -t are set by the shared command line parser straight into the text engine's variables ...
-ba_amode        db 0                            ; ... (the text engine uses these two instead of its own copies)
+ba_amode        db 0                            ; -h / -t are set by the shared command line parser straight into the text engine's variable (the engine uses this copy)
 
 
 ; ============================================================================ text-mode engine (ASCII anime: BAFH / BAFP / N4wH movies)
@@ -192,6 +206,9 @@ ba_start:                                       ; entered from ba_launch (shell)
         add     ax, 1000h               ; far font buffers: 64K past PSP
         mov     [ba_fbseg], ax
         add     ax, (2*ba_FBSZ+15)/16
+        mov     [ba_rgseg], ax          ; DMPLAY: the ring's disk buffer follows the font buffers, then (sound) the 64 KB sound ring and its staging area.
+        add     ax, ba_RGCH/16 + 2      ; (the shipped BIGPERF build put the sound ring on top of the font-record buffers: the glyph records of a frame were played as sound and
+        mov     [ba_audbase], ax        ;  the sound decoder overwrote the glyph records - wrong glyphs and sound off with a sound track)
         cmp     ax, [2]                 ; PSP top-of-memory check
         jbe     .noarg
         mov     dx, msg_nomem
@@ -281,55 +298,117 @@ ba_start:                                       ; entered from ba_launch (shell)
         mov     [ba_xmsentry+2], es
         push    cs
         pop     es              ; int 2F/4310 clobbered ES
-        mov     bx, 12                  ; raw (default) vs packed (-s)
-        cmp     byte [ba_memsave], 0
-        je      .szsel
-        mov     bx, 8
-.szsel: mov     ax, [ba_hdr+bx]
-        mov     dx, [ba_hdr+bx+2]
+        ; ---- memory policy (DMPLAY 1.1) ----
+        ; Unpack the whole movie into memory (no disk during playback) when it fits - or when -m KB is given and it fits in that.  Otherwise (or with -s) the PACKED movie is
+        ; streamed from the disk through a ring in extended memory of as much memory as there is (less the sound track, which is kept in memory), refilled in idle time.
+        mov     ah, 08h
+        call    far [ba_xmsentry]
+        mov     [ba_xmsfree], ax                ; the largest free block (KB)
+        mov     word [ba_needkb], 8             ; (what the report says when there is nothing)
+        cmp     ax, 4
+        jbe     ba_noxms
+        sub     ax, 2                           ; HIMEM must not be asked for more than it has: leave 2 KB
+        mov     bx, [ba_mem_kb]                 ; -m KB (0: everything)
+        test    bx, bx
+        jz      .bud
+        cmp     bx, ax
+        jae     .bud
+        mov     ax, bx
+.bud:   mov     [ba_budget], ax
+        xor     di, di                          ; DI = KB the sound track needs in XMS (0: none)
+        cmp     byte [ba_aflag], 0
+        je      .na
+        mov     ax, [ba_adleft]
+        mov     dx, [ba_adleft+2]
         add     ax, 1023
         adc     dx, 0
-        mov     cx, 10                  ; /1024 -> KB
-.div:   shr     dx, 1
+        mov     cx, 10
+.ak:    shr     dx, 1
         rcr     ax, 1
-        loop    .div
-        inc     ax                      ; slack KB
+        loop    .ak
+        inc     ax
+        mov     di, ax
+.na:    mov     [ba_audkb], di
+        mov     ax, [ba_hdr+12]                 ; the unpacked movie in KB (+1)
+        mov     dx, [ba_hdr+14]
+        add     ax, 1023
+        adc     dx, 0
+        mov     cx, 10
+.rk:    shr     dx, 1
+        rcr     ax, 1
+        loop    .rk
+        test    dx, dx
+        jnz     .ring                           ; more than 64 MB: stream
+        inc     ax
         mov     [ba_needkb], ax
-        mov     ah, 08h                 ; DMPLAY memory policy: largest free XMS block (KB) ...
-        call    far [ba_xmsentry]
-        mov     [ba_xmsfree], ax
+        cmp     byte [ba_sopt], 0               ; -s: stream
+        jne     .ring
+        add     ax, di
+        jc      .ring
+        cmp     ax, [ba_budget]
+        ja      .ring
         mov     ax, [ba_needkb]
-        cmp     byte [ba_aflag], 0      ; ... must hold the movie and, when there is one, the sound track (else it would be read from the disk during playback)
-        je      .nsnd
-        mov     bx, [ba_adleft]
-        mov     cx, [ba_adleft+2]
-        add     bx, 1023
-        adc     cx, 0
-        mov     dx, 10
-.akb:   shr     cx, 1
-        rcr     bx, 1
-        dec     dx
-        jnz     .akb
-        inc     bx
-        add     ax, bx
-        jc      .tight
-.nsnd:  cmp     ax, [ba_xmsfree]
-        jbe     .fits
-.tight: cmp     byte [ba_memsave], 0    ; does not fit unpacked: switch to mem-save (packed stream, about half) and look again
-        jne     .nofit
-        mov     byte [ba_memsave], 1
-        mov     bx, 8
-        jmp     .szsel
-.nofit: mov     ax, [ba_needkb]         ; even packed it is too big: tell the numbers
-        cmp     ax, [ba_xmsfree]
-        ja      ba_noxms
-.fits:  mov     ax, [ba_needkb]
+        jmp     .alloc                          ; unpacked: it fits
+.ring:  mov     ax, [ba_hdr+8]                  ; the ring: no bigger than the packed movie (+ slack), no bigger than the memory, sound track excluded
+        mov     dx, [ba_hdr+10]
+        add     ax, 1023
+        adc     dx, 0
+        mov     cx, 10
+.pk:    shr     dx, 1
+        rcr     ax, 1
+        loop    .pk
+        test    dx, dx
+        jz      .pkok
+        mov     ax, 0FFFFh
+.pkok:  add     ax, 8
+        jnc     .pk2
+        mov     ax, 0FFFFh
+.pk2:   mov     bx, ax                          ; BX = packed KB + slack
+        mov     ax, [ba_budget]
+        sub     ax, [ba_audkb]
+        jnc     .avl
+        xor     ax, ax
+.avl:   cmp     ax, 32                          ; no room for the sound track as well: it will be read from the disk, the ring gets all
+        jae     .rmin
+        mov     ax, [ba_budget]
+.rmin:  cmp     ax, bx
+        jbe     .rsz
+        mov     ax, bx
+.rsz:   and     ax, 0FFFCh                      ; whole 4 KB chunks
+        cmp     ax, 8
+        jae     .rok
+        mov     word [ba_needkb], 8      ; (the least a ring can work with)
+        jmp     ba_noxms
+.rok:   mov     [ba_needkb], ax
+        mov     byte [ba_memsave], 1            ; (the text engine's "packed stream in XMS" decoder, fed from the ring)
+        mov     byte [ba_ringmode], 1
+.alloc: mov     ax, [ba_needkb]
         mov     dx, ax
         mov     ah, 09h
         call    far [ba_xmsentry]
         or      ax, ax
-        jz      ba_noxms
-        mov     [ba_xmshandle], dx
+        jnz     .got
+        cmp     byte [ba_ringmode], 0           ; refused (fragmented / reserved XMS): the ring asks for a little less
+        je      ba_noxms
+        mov     ax, [ba_needkb]
+        mov     dx, ax
+        shr     dx, 4
+        cmp     dx, 16
+        jae     .sh
+        mov     dx, 16
+.sh:    sub     ax, dx
+        and     ax, 0FFFCh
+        cmp     ax, 8
+        jb      ba_noxms
+        mov     [ba_needkb], ax
+        jmp     .alloc
+.got:   mov     [ba_xmshandle], dx
+        cmp     byte [ba_ringmode], 0
+        je      .norg
+        movzx   eax, word [ba_needkb]           ; the ring's size in bytes
+        shl     eax, 10
+        mov     [ba_rg_sz], eax
+.norg:
 
         ; ---- loading screen (Touhou style) ----
         call    ba_vidinit
@@ -342,7 +421,11 @@ ba_start:                                       ; entered from ba_launch (shell)
         mov     bx, 8
 .lsel:  mov     dx, [ba_hdr+bx+2]
         mov     ax, [ba_hdr+bx]
-        push    ax
+        cmp     byte [ba_ringmode], 0
+        je      .lgo
+        mov     ax, [ba_rg_sz]          ; ring: the progress is the ring being filled
+        mov     dx, [ba_rg_sz+2]
+.lgo:   push    ax
         mov     ax, dx
         xor     dx, dx
         div     cx
@@ -358,23 +441,13 @@ ba_start:                                       ; entered from ba_launch (shell)
         ; ---- load + LZSS depack into XMS ----
         cmp     byte [ba_memsave], 0
         je      .fullload
-.mscopy:                                ; mem-save: copy packed -> XMS
-        mov     bx, [ba_fh]
-        mov     cx, ba_IOSZ
-        mov     dx, ba_iobuf
-        mov     ah, 3Fh
-        int     21h
-        jc      .msdone
-        or      ax, ax
-        jz      .msdone
-        mov     cx, ax
-        call    ba_dexor
-        inc     cx
-        and     cx, 0FFFEh
-        call    ba_xmsput2
+.mscopy:                                ; ring (streaming): fill the ring in XMS from the file; the rest is read during playback in idle time
+        call    ba_rg_init
+.rgl:   call    ba_rg_fill1
+        jc      .rgd
         call    ba_progress
-        jmp     .mscopy
-.msdone:
+        jmp     .rgl
+.rgd:
 .lrest2: cmp    byte [ba_curlet], 15
         jae     .lok2
         call    ba_lightone
@@ -426,9 +499,15 @@ ba_start:                                       ; entered from ba_launch (shell)
         jmp     .lrest
 .lok:
 ba_loadend:
-        mov     bx, [ba_fh]
+        cmp     byte [ba_ringmode], 0
+        je      .cls
+        cmp     byte [ba_rg_eof], 0
+        je      .nocls                  ; the ring is fed from this file during playback
+.cls:   mov     bx, [ba_fh]
         mov     ah, 3Eh
         int     21h
+.nocls:
+        mov     word [ba_rg_ch], ba_RGPLAY      ; playback: small reads
         cmp     byte [ba_aflag], 0         ; audio -> XMS: no floppy reads
         je      .noal                   ; during playback (real-HW stalls)
         call    ba_audload
@@ -870,6 +949,7 @@ ba_mainloop:
         mov     ax, [ba_frame]
         cmp     ax, [ba_nframes]
         jae     ba_done
+        call    ba_rg_tick              ; DMPLAY: the frame is on the screen: one small disk read to keep the ring full, only when on time (a whole frame period is left)
 
         mov     ah, 01h                 ; keys: ESC quit, M mute, SPACE pause
         int     16h
@@ -901,6 +981,12 @@ ba_mainloop:
         jmp     ba_mainloop
 
 ba_done:
+        cmp     byte [ba_ringmode], 0
+        je      .nrg
+        mov     bx, [ba_fh]             ; the movie file stayed open for the ring
+        mov     ah, 3Eh
+        int     21h
+.nrg:
         in      al, 61h                 ; speaker off
         and     al, 0FCh
         out     61h, al
@@ -1171,7 +1257,11 @@ ba_refill_p:
         mov     cx, [ba_prleft]
         inc     cx
         and     cx, 0FFFEh
-.pull:
+.pull:  cmp     byte [ba_ringmode], 0
+        je      .src
+        call    ba_rg_prepare           ; ring: make sure CX bytes are there (disk read when not), [xoff] = ring offset; CF: no data (truncated file)
+        jc      .zero
+.src:
         mov     [ba_emb_len], cx
         mov     word [ba_emb_len+2], 0
         mov     ax, [ba_xmshandle]
@@ -1188,7 +1278,11 @@ ba_refill_p:
         call    far [ba_xmsentry]
         add     [ba_xoff], cx
         adc     word [ba_xoff+2], 0
-        sub     [ba_prleft], cx
+        cmp     byte [ba_ringmode], 0
+        je      .nr
+        add     [ba_rg_r], cx
+        adc     word [ba_rg_r+2], 0
+.nr:    sub     [ba_prleft], cx
         sbb     word [ba_prleft+2], 0
         jnc     .nc
         xor     ax, ax
@@ -1201,6 +1295,215 @@ ba_refill_p:
         pop     dx
         pop     cx
         ret
+.zero:  push    di                      ; the file ended early: zeros (the decoder then ends the movie by its own count)
+        push    es
+        push    ds
+        pop     es
+        mov     di, ba_iobuf
+        mov     cx, ba_IOSZ
+        xor     al, al
+        rep stosb
+        pop     es
+        pop     di
+        xor     ax, ax
+        mov     [ba_prleft], ax
+        mov     [ba_prleft+2], ax
+        mov     word [ba_ppos], ba_iobuf
+        mov     word [ba_pfill], ba_iobuf + ba_IOSZ
+        pop     si
+        pop     dx
+        pop     cx
+        ret
+
+; ---- ring streaming of the packed stream (DMPLAY): the XMS block holds the part of the packed file between [rg_r] (decoded up to here) and [rg_w] (read from the file up to here) ----
+ba_RGCH         equ 4096                ; the disk buffer (and the chunk while loading); during playback a chunk is 1 KB: a slow disk must not eat a frame period (divides the ring size)
+ba_RGPLAY       equ 1024
+ba_rg_init:
+        xor     eax, eax
+        mov     [ba_rg_w], eax
+        mov     [ba_rg_r], eax
+        mov     byte [ba_rg_eof], 0
+        mov     ax, [ba_hdr+8]          ; packed bytes still to read from the file
+        mov     [ba_rg_fleft], ax
+        mov     ax, [ba_hdr+10]
+        mov     [ba_rg_fleft+2], ax
+        ret
+
+ba_rg_fill1:                            ; (all registers kept, CF = result)
+        pushad
+        call    ba_rg_fill0
+        popad
+        ret
+ba_rg_fill0:                            ; one chunk from the file into the ring; CF set when nothing was added (ring full or file finished)
+        cmp     byte [ba_rg_eof], 0
+        jne     .no
+        mov     eax, [ba_rg_w]
+        sub     eax, [ba_rg_r]
+        movzx   edx, word [ba_rg_ch]
+        add     eax, edx
+        cmp     eax, [ba_rg_sz]
+        ja      .no
+        mov     cx, [ba_rg_ch]
+        cmp     word [ba_rg_fleft+2], 0
+        jne     .rd
+        cmp     cx, [ba_rg_fleft]
+        jbe     .rd
+        mov     cx, [ba_rg_fleft]
+        test    cx, cx
+        jz      .eof
+.rd:    mov     [ba_rg_want], cx        ; DOS may return less than asked (redirectors, some drivers): read on until the chunk is full, so that chunks stay 4 KB aligned in the ring
+        mov     word [ba_rg_got], 0
+.rl:    pushad
+        mov     cx, [ba_rg_want]
+        sub     cx, [ba_rg_got]
+        mov     dx, [ba_rg_got]
+        mov     bx, [ba_fh]
+        push    ds
+        push    es
+        mov     ax, [ba_rgseg]
+        mov     ds, ax
+        mov     ah, 3Fh
+        int     21h
+        pop     es
+        pop     ds
+        cld
+        mov     [ba_rg_ax], ax
+        setc    byte [ba_rg_cf]
+        popad
+        cmp     byte [ba_rg_cf], 0
+        jne     .rdone
+        mov     ax, [ba_rg_ax]
+        or      ax, ax
+        jz      .rdone
+        add     [ba_rg_got], ax
+        mov     ax, [ba_rg_got]
+        cmp     ax, [ba_rg_want]
+        jb      .rl
+.rdone: mov     cx, [ba_rg_got]
+        test    cx, cx
+        jz      .eof
+        sub     [ba_rg_fleft], cx
+        sbb     word [ba_rg_fleft+2], 0
+        call    ba_dexor_far            ; N4wH: de-XOR the signed first KB (CX bytes at the start of the buffer)
+        test    cx, 1
+        jz      .ev
+        push    es                      ; odd length (end of file): pad with a zero byte
+        mov     es, [ba_rgseg]
+        mov     bx, cx
+        mov     byte [es:bx], 0
+        pop     es
+        inc     cx
+.ev:    mov     eax, [ba_rg_w]          ; ring offset = w mod size
+        xor     edx, edx
+        mov     ebx, [ba_rg_sz]
+        div     ebx
+        mov     [ba_emb_dsto], edx
+        mov     [ba_emb_len], cx
+        mov     word [ba_emb_len+2], 0
+        mov     word [ba_emb_srch], 0
+        mov     word [ba_emb_srco], 0
+        mov     ax, [ba_rgseg]
+        mov     [ba_emb_srco+2], ax
+        mov     ax, [ba_xmshandle]
+        mov     [ba_emb_dsth], ax
+        push    si
+        mov     si, ba_emb
+        mov     ah, 0Bh
+        call    far [ba_xmsentry]
+        pop     si
+        movzx   eax, cx
+        add     [ba_rg_w], eax
+        add     [ba_xoff], eax          ; (the loading screen measures its progress with xoff)
+        mov     ax, [ba_rg_fleft]
+        or      ax, [ba_rg_fleft+2]
+        jnz     .more
+        mov     byte [ba_rg_eof], 1
+.more:  clc
+        ret
+.eof:   mov     byte [ba_rg_eof], 1
+.no:    stc
+        ret
+
+ba_rg_tick:                             ; once per frame, right after the flip: top the ring up by one small chunk. When a read made the player late (the clock moved on during
+        cmp     byte [ba_ringmode], 0   ; the read) the disk is left alone for 16 frames: a late frame is flipped without vsync waits, which shows as wrong glyphs on the edges
+        je      .x
+        cmp     byte [ba_rg_eof], 0
+        jne     .x
+        cmp     byte [ba_rg_hold], 0
+        je      .go
+        dec     byte [ba_rg_hold]
+        ret
+.go:    mov     ax, [ba_tick]           ; behind schedule already: no disk now
+        cmp     ax, [ba_frame]
+        jne     .x
+        pushfd
+        push    es
+        call    ba_rg_fill1
+        pop     es
+        popfd
+        cld
+        mov     ax, [ba_tick]
+        cmp     ax, [ba_frame]
+        je      .x
+        mov     byte [ba_rg_hold], 16
+.x:     ret
+
+ba_rg_prepare:                          ; CX = bytes wanted: read from the file until they are in the ring; [xoff] := ring offset of the read position; CF set when there are none
+.wait:  mov     eax, [ba_rg_w]
+        sub     eax, [ba_rg_r]
+        movzx   edx, cx
+        cmp     eax, edx
+        jae     .ok
+        push    cx
+        call    ba_rg_fill1
+        pop     cx
+        jnc     .wait
+        mov     eax, [ba_rg_w]          ; nothing more will come
+        sub     eax, [ba_rg_r]
+        and     ax, 0FFFEh
+        jz      .none
+        mov     cx, ax
+.ok:    mov     eax, [ba_rg_r]
+        xor     edx, edx
+        mov     ebx, [ba_rg_sz]
+        div     ebx
+        mov     [ba_xoff], edx
+        clc
+        ret
+.none:  stc
+        ret
+
+ba_dexor_far:                           ; like ba_dexor, for CX bytes at the start of the ring buffer segment
+        cmp     word [ba_xorleft], 0
+        je      .no
+        push    ax
+        push    bx
+        push    cx
+        push    si
+        push    es
+        mov     es, [ba_rgseg]
+        xor     si, si
+        mov     bx, [ba_xptr]
+        cmp     cx, [ba_xorleft]
+        jbe     .cnt
+        mov     cx, [ba_xorleft]
+.cnt:   sub     [ba_xorleft], cx
+        jcxz    .fin
+.go:    mov     al, [bx]
+        xor     [es:si], al
+        inc     si
+        inc     bx
+        cmp     bx, ba_wmkey+10
+        jb      .nw
+        mov     bx, ba_wmkey
+.nw:    loop    .go
+.fin:   mov     [ba_xptr], bx
+        pop     es
+        pop     si
+        pop     cx
+        pop     bx
+        pop     ax
+.no:    ret
 
 ; ================= BAFH (S2 Huffman) decoder =================
 ; bitstream is MSB-first; byte source via [hbvec] (al = next byte,
@@ -1612,8 +1915,7 @@ ba_PWMFLOOR equ 13000
         mov     al, [ba_xlattab+128]
         mov     [ba_curpwm], al
         mov     [ba_asil], al
-        mov     ax, cs                  ; ring + staging segments
-        add     ax, 1000h
+        mov     ax, [ba_audbase]        ; ring + staging segments (DMPLAY: behind the font-record buffers, not on top of them)
         mov     [ba_bufseg], ax
         add     ax, 1000h
         mov     [ba_stgseg], ax
@@ -2523,6 +2825,25 @@ ba_datname db 'BADAPPLE.DAT', 0            ; default video (arg overrides)
 ba_msgxms  db 'not enough extended memory (XMS) for this movie - or no XMS driver (load HIMEM.SYS)', 13, 10, '$'
 ba_needkb  dw 0
 ba_xmsfree dw 0
+ba_budget  dw 0
+ba_audkb   dw 0
+ba_mem_kb  dw 0                         ; -m KB (0 = all the memory there is), copied by the shell
+ba_sopt    db 0                         ; -s: always stream the packed movie
+ba_ringmode db 0
+ba_memsave db 0                         ; the packed movie is decoded on the fly (set together with ba_ringmode)
+ba_rg_eof  db 0
+ba_rgseg   dw 0
+ba_audbase dw 0
+ba_rg_sz   dd 0
+ba_rg_w    dd 0
+ba_rg_r    dd 0
+ba_rg_fleft dd 0
+ba_rg_want dw 0
+ba_rg_ch   dw ba_RGCH
+ba_rg_hold db 0
+ba_rg_got  dw 0
+ba_rg_ax   dw 0
+ba_rg_cf   db 0
 
 ba_fh       dw 0
 ba_iofill   dw 0
@@ -3106,6 +3427,7 @@ parse_cmdline:
 .a1:    cmp     al, 'm'
         jne     .c1
         call    .num
+        mov     [ba_mem_kb], bx                 ; text mode: the same budget, exactly as given
         movzx   eax, bx
         cmp     eax, 256
         jae     .m2
@@ -3158,7 +3480,7 @@ parse_cmdline:
         jmp     .next
 .s5:    cmp     al, 's'                         ; text-mode engine only: mem-save
         jne     .h5
-        mov     byte [ba_memsave], 1
+        mov     byte [ba_sopt], 1
         jmp     .next
 .h5:    cmp     al, 'h'                         ; text-mode engine only: audio at half rate
         jne     .t5
